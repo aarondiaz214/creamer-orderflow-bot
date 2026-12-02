@@ -1,0 +1,80 @@
+name: Creamer scanner (NY open)
+
+# Two start times cover both daylight-saving seasons. The bot itself waits for 9:30 ET,
+# scans every 5 minutes until 11:05 ET, then posts the session wrap. A run that starts
+# after 11:05 ET, on a weekend or on an NYSE holiday exits without sending anything.
+on:
+  schedule:
+    - cron: "7 13 * * 1-5"    # 8:07 ET in winter (EST) / 9:07 ET in summer (EDT)
+    - cron: "7 14 * * 1-5"    # 9:07 ET in winter / 10:07 ET in summer (backup)
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "live = normal morning run | telegram-test = send one sample BUY alert | replay = replay past sessions to Telegram"
+        required: true
+        default: telegram-test
+        type: choice
+        options: [telegram-test, replay, live]
+      days:
+        description: "replay: how many past sessions"
+        required: false
+        default: "1"
+
+concurrency:
+  group: creamer-scanner
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      CREAMER_BOT_TOKEN: ${{ secrets.CREAMER_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+      EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
+      SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unpack the bot (package.b85 = the whole creamer_orderflow folder, xz + base85)
+        run: |
+          python - <<'PY'
+          import base64, io, lzma, tarfile
+          raw = lzma.decompress(base64.b85decode(open("package.b85").read().strip()))
+          tarfile.open(fileobj=io.BytesIO(raw)).extractall(".", filter="data")
+          PY
+          ls creamer_orderflow
+      - name: Install
+        run: pip install -q -r creamer_orderflow/requirements-actions.txt
+      - name: Check secrets
+        run: |
+          test -n "$CREAMER_BOT_TOKEN" || { echo "::error::Add the CREAMER_BOT_TOKEN repository secret"; exit 1; }
+          test -n "$TELEGRAM_CHAT_ID" || { echo "::error::Add the TELEGRAM_CHAT_ID repository secret"; exit 1; }
+      - name: Tests
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: creamer_orderflow
+        run: python -m pytest -q
+      - name: Morning session (waits for 9:30 ET)
+        if: github.event_name == 'schedule' || inputs.mode == 'live'
+        working-directory: creamer_orderflow
+        run: python run_bot.py scan --loop
+      - name: Telegram test (one sample BUY alert)
+        if: inputs.mode == 'telegram-test'
+        working-directory: creamer_orderflow
+        run: python run_bot.py telegram-test
+      - name: Replay past sessions
+        if: inputs.mode == 'replay'
+        working-directory: creamer_orderflow
+        run: python run_bot.py scan --replay-last --days "${{ inputs.days }}"
+      - name: Heartbeat (keeps the schedule active)
+        if: always() && github.event_name == 'schedule'
+        run: |
+          mkdir -p state && date -u +"%Y-%m-%dT%H:%M:%SZ" > state/last_run.txt
+          git config user.name "creamer-bot" && git config user.email "actions@users.noreply.github.com"
+          git add state/last_run.txt && git commit -m "heartbeat" -q && git push -q || true
